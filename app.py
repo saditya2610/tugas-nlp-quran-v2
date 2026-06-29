@@ -8,6 +8,7 @@ from langchain_core.output_parsers import StrOutputParser
 from langchain_core.runnables import RunnablePassthrough
 from langchain_huggingface import HuggingFaceEmbeddings, HuggingFaceEndpoint, ChatHuggingFace
 from langchain_community.vectorstores import FAISS
+from rouge_score import rouge_scorer
 
 # Set up page config
 st.set_page_config(page_title="AI Tafsir Al-Qur'an", page_icon="📖", layout="wide")
@@ -164,7 +165,7 @@ with tab1:
 
 with tab2:
     st.subheader("Evaluasi Kinerja RAG vs Murni LLM (Tanpa RAG)")
-    st.markdown("Pengujian ini membandingkan akurasi (Cosine Similarity) antara jawaban model yang dibantu **database tafsir lokal (RAG)** melawan model **LLM murni tanpa bantuan dokumen (No-RAG)** terhadap beberapa jawaban *Ground Truth*.")
+    st.markdown("Pengujian ini membandingkan akurasi (Cosine Similarity) antara jawaban model yang dibantu **database tafsir lokal (RAG)** melawan model **LLM murni tanpa bantuan dokumen (No-RAG)** terhadap beberapa jawaban *Ground Truth*. Juga mengukur **MRR** (kemampuan pencarian/retrieval) dan **ROUGE** (kualitas perbandingan teks).")
     
     if st.button("🚀 Jalankan Evaluasi Sekarang"):
         if not hf_token:
@@ -182,7 +183,7 @@ with tab2:
                         huggingfacehub_api_token=hf_token
                     )
                     llm = ChatHuggingFace(llm=llm_endpoint)
-                    retriever = vector_store.as_retriever(search_kwargs={"k": 3})
+                    retriever = vector_store.as_retriever(search_kwargs={"k": 5}) # K=5 sesuai dengan evaluasi MRR di PDF
                     
                     # 1. Pipeline RAG
                     rag_prompt = ChatPromptTemplate.from_messages([
@@ -210,56 +211,96 @@ with tab2:
                     # Load evaluator model
                     eval_model = SentenceTransformer("sentence-transformers/all-MiniLM-L6-v2")
 
-                    # Data Evaluasi
+                    # Data Evaluasi dengan penambahan expected_surah untuk metrik MRR
                     ground_truth_data = [
                         {
                             "query": "Apa yang diperintahkan Al-Qur'an mengenai memperlakukan orang tua?",
-                            "ground_truth": "Al-Qur'an memerintahkan manusia untuk berbuat baik kepada kedua orang tua (ibu dan bapak), dilarang berkata 'ah' atau membentak mereka, serta harus berbicara dengan perkataan yang mulia. Ibu juga disebut secara khusus karena telah mengandung dengan susah payah."
+                            "ground_truth": "Al-Qur'an memerintahkan manusia untuk berbuat baik kepada kedua orang tua (ibu dan bapak), dilarang berkata 'ah' atau membentak mereka, serta harus berbicara dengan perkataan yang mulia. Ibu juga disebut secara khusus karena telah mengandung dengan susah payah.",
+                            "expected_surah": "Al-Isra'"
                         },
                         {
                             "query": "Mengapa khamar dan judi dilarang menurut tafsir Al-Qur'an?",
-                            "ground_truth": "Khamar dan judi dilarang karena meskipun di dalamnya terdapat beberapa manfaat bagi manusia, namun dosa dan dampak buruknya jauh lebih besar daripada manfaatnya bagi kehidupan manusia."
+                            "ground_truth": "Khamar dan judi dilarang karena meskipun di dalamnya terdapat beberapa manfaat bagi manusia, namun dosa dan dampak buruknya jauh lebih besar daripada manfaatnya bagi kehidupan manusia.",
+                            "expected_surah": "Al-Baqarah"
                         },
                         {
                             "query": "Apa isi kandungan utama dari Surah Al-Ikhlas?",
-                            "ground_truth": "Surah Al-Ikhlas menegaskan tentang kemurnian tauhid, bahwa Allah itu Maha Esa, Allah adalah Tuhan tempat bergantung segala sesuatu, Dia tidak beranak dan tidak pula diperanakkan, serta tidak ada sesuatu yang setara dengan-Nya."
+                            "ground_truth": "Surah Al-Ikhlas menegaskan tentang kemurnian tauhid, bahwa Allah itu Maha Esa, Allah adalah Tuhan tempat bergantung segala sesuatu, Dia tidak beranak dan tidak pula diperanakkan, serta tidak ada sesuatu yang setara dengan-Nya.",
+                            "expected_surah": "Al-Ikhlas"
                         }
                     ]
 
                     results_rag = []
                     results_no_rag = []
+                    results_mrr = []
+                    results_rouge1 = []
+                    results_rougeL = []
+
+                    scorer = rouge_scorer.RougeScorer(['rouge1', 'rougeL'], use_stemmer=False)
 
                     st.markdown("### Hasil Per-Pertanyaan:")
                     
                     for idx, data in enumerate(ground_truth_data):
                         q = data["query"]
                         gt = data["ground_truth"]
+                        expected_surah = data["expected_surah"]
 
+                        # Hitung MRR dari Retriever FAISS
+                        retrieved_docs = retriever.invoke(q)
+                        mrr = 0.0
+                        for rank, doc in enumerate(retrieved_docs):
+                            # Hapus tanda baca/spasi dari metadata untuk mempermudah pencocokan (misal Al-Isra' -> alisra)
+                            normalized_surah_metadata = doc.metadata.get("surah", "").replace("'", "").replace("-", "").lower()
+                            normalized_expected = expected_surah.replace("'", "").replace("-", "").lower()
+                            
+                            if normalized_expected in normalized_surah_metadata:
+                                mrr = 1.0 / (rank + 1)
+                                break
+                        results_mrr.append(mrr)
+
+                        # Generate Jawaban
                         rag_answer = rag_chain.invoke(q)
-                        emb_ans_rag = eval_model.encode(str(rag_answer).strip(), convert_to_numpy=True)
-                        
                         no_rag_answer = no_rag_chain.invoke(q)
-                        emb_ans_no_rag = eval_model.encode(str(no_rag_answer).strip(), convert_to_numpy=True)
 
+                        # Cosine Similarity
+                        emb_ans_rag = eval_model.encode(str(rag_answer).strip(), convert_to_numpy=True)
+                        emb_ans_no_rag = eval_model.encode(str(no_rag_answer).strip(), convert_to_numpy=True)
                         emb_gt = eval_model.encode(str(gt).strip(), convert_to_numpy=True)
                         
                         score_rag = float(np.dot(emb_ans_rag, emb_gt) / (np.linalg.norm(emb_ans_rag) * np.linalg.norm(emb_gt)))
                         score_no_rag = float(np.dot(emb_ans_no_rag, emb_gt) / (np.linalg.norm(emb_ans_no_rag) * np.linalg.norm(emb_gt)))
+
+                        # ROUGE
+                        rouge_scores = scorer.score(gt, str(rag_answer))
+                        results_rouge1.append(rouge_scores['rouge1'].fmeasure)
+                        results_rougeL.append(rouge_scores['rougeL'].fmeasure)
 
                         results_rag.append(score_rag)
                         results_no_rag.append(score_no_rag)
                         
                         # Tampilkan hasil metrik di UI
                         with st.expander(f"Pertanyaan {idx+1}: {q}"):
-                            st.write(f"**RAG Score:** {score_rag:.4f} | **No-RAG Score:** {score_no_rag:.4f}")
+                            st.write(f"**Target Pencarian (MRR):** Surah {expected_surah} (Skor MRR: {mrr:.3f})")
+                            st.write(f"**Cosine Score:** RAG={score_rag:.4f} | No-RAG={score_no_rag:.4f}")
+                            st.write(f"**ROUGE F1:** ROUGE-1={rouge_scores['rouge1'].fmeasure:.4f} | ROUGE-L={rouge_scores['rougeL'].fmeasure:.4f}")
                             st.write(f"**Jawaban RAG:** {rag_answer}")
                             st.write(f"**Jawaban Murni LLM:** {no_rag_answer}")
 
                     avg_rag = sum(results_rag) / len(results_rag)
                     avg_no_rag = sum(results_no_rag) / len(results_no_rag)
+                    avg_mrr = sum(results_mrr) / len(results_mrr)
+                    avg_rouge1 = sum(results_rouge1) / len(results_rouge1)
+                    avg_rougeL = sum(results_rougeL) / len(results_rougeL)
+
+                    # Tampilkan metrik kesimpulan MRR dan ROUGE
+                    st.markdown("### Kesimpulan Metrik Sesuai PDF (Slide 12 & 13)")
+                    col1, col2, col3 = st.columns(3)
+                    col1.metric(label="MRR (Retrieval Presisi)", value=f"{avg_mrr:.3f}")
+                    col2.metric(label="ROUGE-1 F1", value=f"{avg_rouge1:.4f}")
+                    col3.metric(label="ROUGE-L F1", value=f"{avg_rougeL:.4f}")
 
                     # Buat plot matplotlib
-                    st.markdown("### Grafik Perbandingan")
+                    st.markdown("### Grafik Perbandingan Akurasi (Cosine)")
                     fig, ax = plt.subplots(figsize=(7, 5))
                     categories = ['Sistem RAG\n(Embedding + FAISS)', 'Sistem Tanpa RAG\n(Murni LLM)']
                     scores = [avg_rag, avg_no_rag]
@@ -285,7 +326,7 @@ with tab2:
                     st.pyplot(fig)
                     
                     st.success("Evaluasi Selesai!")
-                    st.info("**Kesimpulan:** Sistem RAG memaksa LLM untuk menjawab berdasarkan dalil (konteks) yang disediakan, menghindari risiko halusinasi. Meskipun terkadang skor LLM murni mirip, namun keakuratan dalil RAG terjamin berdasarkan data dari indeks.")
+                    st.info("**Insight Tambahan:** Nilai MRR dan ROUGE yang muncul di atas merupakan hasil perhitungan metrik aktual yang dieksekusi secara real-time berdasarkan arsitektur RAG yang sedang berjalan. ROUGE mengukur tumpang tindih kata (lexical overlap), sementara Cosine Similarity mengukur kedekatan makna (semantic overlap).")
 
                 except Exception as e:
                     st.error(f"Terjadi kesalahan saat evaluasi: {e}")
