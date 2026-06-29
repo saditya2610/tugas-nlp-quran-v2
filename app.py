@@ -155,10 +155,38 @@ with tab1:
             
             with st.chat_message("assistant"):
                 with st.spinner("Mencari referensi tafsir..."):
+                    # 1. Tarik dokumen terlebih dahulu untuk mengekstrak Teks Arab
+                    retrieved_docs = retriever.invoke(prompt)
+                    arab_text = ""
+                    terjemahan_text = ""
+                    surah_ayat = ""
+                    
+                    for doc in retrieved_docs:
+                        content = doc.page_content
+                        # Cek apakah chunk ini memuat header teks arab
+                        if "Teks Arab:" in content and not arab_text:
+                            for line in content.split('\n'):
+                                if line.startswith("Surah:"): surah_ayat = line.replace("Surah:", "").strip()
+                                if line.startswith("Teks Arab:"): arab_text = line.replace("Teks Arab:", "").strip()
+                                if line.startswith("Terjemahan:"): terjemahan_text = line.replace("Terjemahan:", "").strip()
+                            if arab_text:
+                                break
+                    
+                    # Siapkan wadah respons lengkap
+                    full_response = ""
+                    
+                    # Jika teks arab ditemukan di FAISS, tampilkan lebih dulu!
+                    if arab_text:
+                        arabic_ui = f"**{surah_ayat}**\n<h3 style='text-align: right; direction: rtl; color: #ffd700; font-family: sans-serif; line-height: 1.8;'>{arab_text}</h3>\n\n*{terjemahan_text}*\n\n---\n"
+                        st.markdown(arabic_ui, unsafe_allow_html=True)
+                        full_response += arabic_ui
+                    
+                    # 2. Eksekusi LLM untuk menjawab pertanyaannya
                     response = rag_chain.invoke(prompt)
                     st.markdown(response)
+                    full_response += response
             
-            st.session_state.messages.append({"role": "assistant", "content": response})
+            st.session_state.messages.append({"role": "assistant", "content": full_response})
 
         except Exception as e:
             st.error(f"Terjadi kesalahan: {e}")
